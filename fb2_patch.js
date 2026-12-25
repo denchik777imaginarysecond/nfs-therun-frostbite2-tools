@@ -14,7 +14,11 @@
  *   mods/res/<asset path>.res[_<type>]      replaces a res in every bundle that contains it
  *   mods/adds/<any>.json                    { "next": "<ebx name>", "add": ["<asset name>", ...] }: copies those assets
  *                                           (ebx, res of the same name, the chunks the res uses) from a bundle that
- *                                           has them into every bundle that holds "next" (e.g. a picture for a livery)
+ *                                           has them into every bundle that holds "next" (e.g. a picture for a livery).
+ *                                           A name with no ebx but a res copies that res (and its chunks) alone.
+ *                                           "copies": [{ "from": "<ebx>", "name": "<new name>" }] adds an ebx under a
+ *                                           new name; its data is mods/ebx/<new name>.ebx (required).
+ *                                           "source": "<bundle>" copies from that bundle instead of the first that has it
  *   (ebx/res and bundle chunks need the asset index: node fb2_extract.js --game "<game dir>" index)
  *
  * Safety:
@@ -175,7 +179,10 @@ function apply() {
   const plan = [];                 // human-readable actions
   const bundleJobs = new Map();    // key sb|bundleId -> { sbFile, bundleId, repl: Map(name -> raw) }
 
+  // ebx made under a new name ("copies" in adds): not in the game yet, they reach their bundles with the adds below
+  const newNames = new Set(adds.flatMap((a) => (a.copies || []).map((c) => 'ebx:' + c.name.toLowerCase())));
   for (const m of mods) {
+    if (newNames.has(m.kind + ':' + m.name)) continue;
     const raw = fs.readFileSync(m.file);
     // a resized texture: where its streamed-later levels end (bundles that hold only the rest need it)
     if (m.kind === 'chunk' && fs.existsSync(m.file + '.json')) raw.logicalOffset = JSON.parse(fs.readFileSync(m.file + '.json', 'utf8')).logicalOffset;
@@ -217,18 +224,39 @@ function apply() {
       const targets = getIndex().filter((e) => e.kind === 'ebx' && e.name.toLowerCase() === next);
       if (!targets.length) throw new Error(`adds: "${a.next}" not found in the game`);
       const list = [];
+      const source = a.source ? a.source.toLowerCase() : null; // the bundle to copy from, if the mod names one
+      const pick = (kind, name) => getIndex().find((e) => e.kind === kind && e.name.toLowerCase() === name && (!source || e.bundle.toLowerCase() === source));
+      const withChunks = (from, res, name) => { // a res and the chunks of its bundle that it names
+        list.push({ from, kind: 'res', name });
+        const data = res.size === res.orig ? res.data : L.unpackBlocks(res.data);
+        const hex = data.toString('hex');
+        for (const c of from.entries.filter((x) => x.kind === 'chunk')) if (hex.includes(c.name)) list.push({ from, kind: 'chunk', name: c.name });
+      };
       for (const name of a.add.map((x) => x.toLowerCase())) {
-        const src = getIndex().find((e) => e.kind === 'ebx' && e.name.toLowerCase() === name);
-        if (!src) throw new Error(`adds: "${name}" not found in the game`);
+        const src = pick('ebx', name);
+        if (!src) {
+          // a res without an ebx of the same name (e.g. a car's physics, loaded by name)
+          const rs = pick('res', name);
+          if (!rs) throw new Error(`adds: "${name}" not found in the game`);
+          const from = parsed(rs);
+          const res = from.entries.find((x) => x.kind === 'res' && x.name.toLowerCase() === name);
+          if (!res) throw new Error(`adds: res "${name}" is not in ${rs.bundle}`);
+          withChunks(from, res, name);
+          continue;
+        }
         const from = parsed(src);
         list.push({ from, kind: 'ebx', name });
         const res = from.entries.find((x) => x.kind === 'res' && x.name.toLowerCase() === name);
-        if (res) {
-          list.push({ from, kind: 'res', name });
-          const data = res.size === res.orig ? res.data : L.unpackBlocks(res.data);
-          const hex = data.toString('hex');
-          for (const c of from.entries.filter((x) => x.kind === 'chunk')) if (hex.includes(c.name)) list.push({ from, kind: 'chunk', name: c.name });
-        }
+        if (res) withChunks(from, res, name);
+      }
+      for (const c of a.copies || []) {
+        // an ebx under a new name: the entry of the original, renamed; its data is the mod's ebx of the new name
+        const fromName = c.from.toLowerCase(), name = c.name.toLowerCase();
+        const src = pick('ebx', fromName);
+        if (!src) throw new Error(`adds: "${c.from}" not found in the game`);
+        if (getIndex().some((e) => (e.kind === 'ebx' || e.kind === 'res') && e.name.toLowerCase() === name)) throw new Error(`adds: "${c.name}" already exists in the game`);
+        if (!modRaw.has('ebx:' + name)) throw new Error(`adds: the copy "${c.name}" needs its data in mods/ebx/${name}.ebx`);
+        list.push({ from: parsed(src), kind: 'ebx', name, source: fromName });
       }
       for (const e of targets) {
         const key = e.sb + '|' + e.bundle;
