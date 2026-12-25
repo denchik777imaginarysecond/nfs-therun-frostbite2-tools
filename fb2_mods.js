@@ -260,6 +260,74 @@ function missingByName(index, addOps, docs) {
   return out;
 }
 
+// A level's subworld lists in its registry (the RegistryContainer of the ebx named like its bundle) every blueprint that
+// its objects spawn: a vehicle spawner's Blueprint, an actor role. The game crashes when it spawns one that is not
+// listed (e.g. a car copied in from another level). Warn, for each ebx the mods change, about every blueprint that its
+// Blueprint and Actor fields name and that the registry of its bundle, as the mods leave it, does not list: the
+// blueprint itself (BlueprintRegistry), its entity, the "Object" (EntityRegistry), and the effect blueprints it uses.
+function unregistered(index, docs, addOps) {
+  const ebxNames = new Set(index.filter((e) => e.kind === 'ebx').map((e) => e.name));
+  const open = (n) => { if (docs.has(n)) return docs.get(n); try { return W.decode(E.readAsGameSees(index, n).data); } catch { return null; } };
+  const byFile = new Map(), scanned = new Set(), fds = new Map();
+  const fdOf = (sb) => { if (!fds.has(sb)) fds.set(sb, fs.openSync(path.join(L.DATA_DIR, sb), 'r')); return fds.get(sb); };
+  const learn = (bundles) => { // file guid -> name, from the headers of these bundles only (the index has no guids)
+    const want = new Set([...bundles].filter((b) => !scanned.has(b))); want.forEach((b) => scanned.add(b)); if (!want.size) return;
+    for (const e of index) if (e.kind === 'ebx' && want.has(e.bundle.toLowerCase())) { try { byFile.set(L.readAsset(fdOf(e.sb), e).toString('hex', 0x30, 0x40), e.name); } catch { /* unreadable */ } }
+  };
+  const withLevel = (bs) => { const out = new Set(bs); for (const b of bs) { const m = b.match(/^(win32\/_c4\/levels\/[^/]+)\//); if (m) out.add(m[1] + '/' + m[1].split('/').pop()); } return out; };
+  for (const op of addOps) for (const n of [...op.list, ...op.made.map((m) => m.name)]) { // what the adds bring (not in those bundles yet)
+    if (!ebxNames.has(n) && !docs.has(n)) continue; const d = open(n); if (d) byFile.set(d.guid, n);
+  }
+  const regs = new Map();
+  const regOf = (sub) => {
+    if (regs.has(sub)) return regs.get(sub);
+    const d = ebxNames.has(sub) || docs.has(sub) ? open(sub) : null;
+    const rc = d && d.instances.find((x) => x.value && x.value.$type === 'RegistryContainer');
+    let lists = null;
+    if (rc) {
+      const key = (r) => r && r.$import !== undefined ? d.imports[r.$import].file + '|' + d.imports[r.$import].instance : r && r.$instance !== undefined ? d.guid + '|' + d.instances[r.$instance].guid : null;
+      lists = {}; for (const l of ['EntityRegistry', 'BlueprintRegistry']) lists[l] = new Set((rc.value[l] || []).map(key));
+    }
+    regs.set(sub, lists); return lists;
+  };
+  const out = [], seen = new Set();
+  for (const [name, d] of docs) {
+    const bundles = [...new Set(index.filter((e) => e.kind === 'ebx' && e.name === name).map((e) => e.bundle.toLowerCase()))];
+    const subs = bundles.map((b) => b.replace(/^win32\//, '')).filter((x) => /^_c4\/levels\//.test(x) && regOf(x));
+    if (!subs.length) continue;
+    const used = new Map(); // "file|instance" of blueprints named by Blueprint / Actor fields
+    const walk = (v, k) => { if (!v || typeof v !== 'object') return; if ((k === 'Blueprint' || k === 'Actor') && v.$import !== undefined) { const im = d.imports[v.$import]; used.set(im.file + '|' + im.instance, im); return; } for (const [kk, c] of Object.entries(v)) if (!kk.startsWith('@') && !kk.startsWith('%')) walk(c, kk); };
+    for (const x of d.instances) walk(x.value, '');
+    if (!used.size) continue;
+    learn(withLevel(bundles));
+    const need = []; // [name, list, "file|instance"]
+    for (const im of used.values()) {
+      let fn = byFile.get(im.file);
+      if (!fn) { learn(withLevel(new Set(index.filter((e) => e.kind === 'ebx' && docs.has(e.name)).map((e) => e.bundle.toLowerCase())))); fn = byFile.get(im.file); }
+      const t = fn && open(fn); if (!t) continue;
+      const x = t.instances.find((y) => y.guid === im.instance);
+      if (!x || !x.value || !/Blueprint$/.test(x.value.$type)) continue;
+      need.push([fn, 'BlueprintRegistry', im.file + '|' + im.instance]);
+      const o = x.value.Object; if (o && o.$instance !== undefined) need.push([fn, 'EntityRegistry', t.guid + '|' + t.instances[o.$instance].guid]);
+      for (const ti of t.imports || []) { // the effects it spawns (e.g. a kit's glass breaking)
+        let en = byFile.get(ti.file); if (!en) { const src = index.find((e) => e.kind === 'ebx' && e.name === fn); if (src) learn(withLevel([src.bundle.toLowerCase()])); en = byFile.get(ti.file); }
+        const te = en && open(en); const y = te && te.instances.find((z) => z.guid === ti.instance);
+        if (y && y.value && y.value.$type === 'EffectBlueprint') need.push([en, 'BlueprintRegistry', ti.file + '|' + ti.instance]);
+      }
+    }
+    for (const sub of subs) {
+      const reg = regOf(sub);
+      for (const [n, l, k] of need) {
+        if (reg[l].has(k)) continue;
+        const id = sub + '|' + l + '|' + k; if (seen.has(id)) continue; seen.add(id);
+        out.push(`${n} (used by ${name}) is not in the ${l} of ${sub}: append { "ref": "${n}", "object": "${k.split('|')[1]}" } to its RegistryContainer`);
+      }
+    }
+  }
+  for (const fd of fds.values()) fs.closeSync(fd);
+  return out;
+}
+
 function build(write) {
   loadGame();
   if (!fs.existsSync(L.INDEX_FILE)) { console.log('Building the asset index (first run only)...'); L.buildIndex(); }
@@ -476,7 +544,7 @@ function build(write) {
     if (r.chars) writeOut(`chunk/${r.charsId}.chunk`, r.chars);
   }
   if (write) cachePrune();
-  const warnings = missingByName(index, addOps, ebx);
+  const warnings = [...missingByName(index, addOps, ebx), ...unregistered(index, ebx, addOps)];
   return { enabled, count, conflicts, outDir, meshReports, warnings };
 }
 
