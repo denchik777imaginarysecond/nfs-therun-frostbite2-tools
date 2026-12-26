@@ -357,6 +357,10 @@ function build(write) {
       if (!d.instances.some((x) => x.guid === inst)) throw new Error(`${name} has no object ${object}`);
       return { file: d.guid, instance: inst };
     }
+    if (ebx.has(key) && object) { // an asset an earlier change edits: its "duplicate" copies exist only there
+      const d = ebx.get(key), inst = String(object).toLowerCase();
+      if (d.instances.some((x) => x.guid === inst)) return { file: d.guid, instance: inst };
+    }
     if (!refCache.has(key)) {
       const p = F.parse(E.readAsGameSees(index, key).data); // throws "ebx not found" for unknown names
       refCache.set(key, { file: p.guid, primary: p.primaryGuid, objects: new Set(p.instances.map((x) => x.guid)) });
