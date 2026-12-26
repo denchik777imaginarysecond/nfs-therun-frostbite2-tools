@@ -117,7 +117,11 @@ function validateMod(m, where) {
     }
     else if (c.type === 'mesh') { if (!c.asset || (!c.glb && c.hide !== true)) bad(`${at}: mesh needs "asset" (model name) and "glb" (file in the mod), or "hide": true`); }
     else if (c.type === 'text') { if (!/^(0x)?[0-9a-f]{1,8}$/i.test(String(c.id || '')) || typeof c.value !== 'string') bad(`${at}: text needs "id" (hex) and "value" (text)`); if (c.lang !== undefined && !/^[a-z]{2}$/i.test(c.lang)) bad(`${at}: "lang" must be a two-letter code like "en"`); }
-    else if (c.type === 'add') { if (!c.next || !Array.isArray(c.add) || !c.add.length || c.add.some((x) => typeof x !== 'string')) bad(`${at}: add needs "next" (ebx name) and "add" (a list of asset names)`); }
+    else if (c.type === 'add') {
+      const okItem = (x) => typeof x === 'string' || (x && typeof x === 'object' && !Array.isArray(x) && typeof x.from === 'string' && typeof x.as === 'string' && Object.keys(x).length === 2);
+      if (!c.next || !Array.isArray(c.add) || !c.add.length || !c.add.every(okItem)) bad(`${at}: add needs "next" (ebx name) and "add" (a list of asset names, or { "from": "<ebx>", "as": "<new name>" })`);
+      if (c.source !== undefined && (typeof c.source !== 'string' || !c.source)) bad(`${at}: "source" is the name of a bundle to copy from`);
+    }
     else if (c.type === 'file') { if (!['ebx', 'res', 'chunk'].includes(c.kind) || !c.name || !c.path) bad(`${at}: file needs "kind" (ebx/res/chunk), "name" and "path"`); }
     else bad(`${at}: unknown type "${c.type}"`);
   });
@@ -200,6 +204,130 @@ function cachePrune() {
 const pngs = new Map(); // a picture used by many textures (a livery) is read once
 const readPngOnce = (f) => { if (!pngs.has(f)) pngs.set(f, TI.readPng(f)); return pngs.get(f); };
 
+// A copy of an ebx under a new name: new file GUID and object GUIDs (made from the new name, so every build gives the
+// same ones), and its "Name" field (if it held the old name) set to the new name.
+function copyEbx(doc, from, as, refTo) {
+  const g = (s) => sha1(s).slice(0, 32);
+  const ids = new Map(doc.instances.map((x) => [x.guid, g(as + '|' + x.guid)]));
+  if (ids.size !== doc.instances.length || new Set(ids.values()).size !== ids.size) throw new Error(`${from}: cannot give its objects new GUIDs`);
+  doc.guid = g('file|' + as);
+  for (const x of doc.instances) x.guid = ids.get(x.guid);
+  doc.primaryGuid = ids.get(doc.primaryGuid);
+  if (doc.imports.some((im) => im.file === doc.guid)) throw new Error(`${from}: unexpected import of its own file`);
+  const main = doc.instances.findIndex((x) => x.guid === doc.primaryGuid);
+  const v = doc.instances[main].value;
+  if (typeof v.Name === 'string' && v.Name.toLowerCase() === from) {
+    const t = W.locate(doc, main, 'Name');
+    t.holder[t.key] = W.convert(doc, t.f, as, refTo);
+  }
+  return doc;
+}
+// Assets that an added ebx loads by NAME (a text field, e.g. a kit's HavokAsset names its physics res): warn when a
+// bundle that gets the ebx would not have that res (neither already, nor added by an "add" next to the same asset).
+function missingByName(index, addOps, docs) {
+  if (!addOps.length) return [];
+  const resNames = new Set(index.filter((e) => e.kind === 'res').map((e) => e.name));
+  const inBundle = new Map(); // "sb|bundle" -> Set("kind:name")
+  const has = (b, k) => { if (!inBundle.has(b)) inBundle.set(b, new Set(index.filter((e) => e.sb + '|' + e.bundle === b).map((e) => e.kind + ':' + e.name))); return inBundle.get(b).has(k); };
+  const out = [], seen = new Set();
+  const names = (v, acc) => { if (typeof v === 'string') { const n = v.toLowerCase(); if (resNames.has(n)) acc.add(n); } else if (v && typeof v === 'object') for (const [k, c] of Object.entries(v)) if (!k.startsWith('@') && !k.startsWith('%')) names(c, acc); return acc; };
+  for (const op of addOps) {
+    const targets = [...new Set(index.filter((e) => e.kind === 'ebx' && e.name === op.next).map((e) => e.sb + '|' + e.bundle))];
+    const together = addOps.filter((o) => o.next === op.next); // everything added next to the same asset
+    const brought = new Set();
+    for (const o of together) {
+      for (const n of o.list) {
+        brought.add(n);
+        const src = index.find((e) => e.kind === 'ebx' && e.name === n && (!o.source || e.bundle.toLowerCase() === o.source)); // where the copy is taken from (as fb2_patch does)
+        if (src && index.some((e) => e.kind === 'res' && e.name === n && e.sb === src.sb && e.bundle === src.bundle)) brought.add(n + '#res');
+      }
+    }
+    const added = [...op.list.filter((n) => index.some((e) => e.kind === 'ebx' && e.name === n)).map((n) => [n, F.parse(E.readAsGameSees(index, n).data).instances]), ...op.made.map((m) => [m.name, docs.get(m.name).instances])];
+    for (const [n, insts] of added) {
+      for (const need of names(insts.map((x) => x.value), new Set())) {
+        if (need === n && brought.has(n + '#res')) continue; // its own res, copied with it
+        if (brought.has(need) || brought.has(need + '#res')) continue;
+        for (const b of targets) {
+          if (has(b, 'res:' + need)) continue;
+          const key = n + '|' + need + '|' + b;
+          if (seen.has(key)) continue;
+          seen.add(key);
+          out.push(`${op.id}: ${n} loads "${need}" by name, but bundle ${b.split('|')[1]} does not have it: add "${need}" to the list`);
+        }
+      }
+    }
+  }
+  return out;
+}
+
+// A level's subworld lists in its registry (the RegistryContainer of the ebx named like its bundle) every blueprint that
+// its objects spawn: a vehicle spawner's Blueprint, an actor role. The game crashes when it spawns one that is not
+// listed (e.g. a car copied in from another level). Warn, for each ebx the mods change, about every blueprint that its
+// Blueprint and Actor fields name and that the registry of its bundle, as the mods leave it, does not list: the
+// blueprint itself (BlueprintRegistry), its entity, the "Object" (EntityRegistry), and the effect blueprints it uses.
+function unregistered(index, docs, addOps) {
+  const ebxNames = new Set(index.filter((e) => e.kind === 'ebx').map((e) => e.name));
+  const open = (n) => { if (docs.has(n)) return docs.get(n); try { return W.decode(E.readAsGameSees(index, n).data); } catch { return null; } };
+  const byFile = new Map(), scanned = new Set(), fds = new Map();
+  const fdOf = (sb) => { if (!fds.has(sb)) fds.set(sb, fs.openSync(path.join(L.DATA_DIR, sb), 'r')); return fds.get(sb); };
+  const learn = (bundles) => { // file guid -> name, from the headers of these bundles only (the index has no guids)
+    const want = new Set([...bundles].filter((b) => !scanned.has(b))); want.forEach((b) => scanned.add(b)); if (!want.size) return;
+    for (const e of index) if (e.kind === 'ebx' && want.has(e.bundle.toLowerCase())) { try { byFile.set(L.readAsset(fdOf(e.sb), e).toString('hex', 0x30, 0x40), e.name); } catch { /* unreadable */ } }
+  };
+  const withLevel = (bs) => { const out = new Set(bs); for (const b of bs) { const m = b.match(/^(win32\/_c4\/levels\/[^/]+)\//); if (m) out.add(m[1] + '/' + m[1].split('/').pop()); } return out; };
+  for (const op of addOps) for (const n of [...op.list, ...op.made.map((m) => m.name)]) { // what the adds bring (not in those bundles yet)
+    if (!ebxNames.has(n) && !docs.has(n)) continue; const d = open(n); if (d) byFile.set(d.guid, n);
+  }
+  const regs = new Map();
+  const regOf = (sub) => {
+    if (regs.has(sub)) return regs.get(sub);
+    const d = ebxNames.has(sub) || docs.has(sub) ? open(sub) : null;
+    const rc = d && d.instances.find((x) => x.value && x.value.$type === 'RegistryContainer');
+    let lists = null;
+    if (rc) {
+      const key = (r) => r && r.$import !== undefined ? d.imports[r.$import].file + '|' + d.imports[r.$import].instance : r && r.$instance !== undefined ? d.guid + '|' + d.instances[r.$instance].guid : null;
+      lists = {}; for (const l of ['EntityRegistry', 'BlueprintRegistry']) lists[l] = new Set((rc.value[l] || []).map(key));
+    }
+    regs.set(sub, lists); return lists;
+  };
+  const out = [], seen = new Set();
+  for (const [name, d] of docs) {
+    const bundles = [...new Set(index.filter((e) => e.kind === 'ebx' && e.name === name).map((e) => e.bundle.toLowerCase()))];
+    const subs = bundles.map((b) => b.replace(/^win32\//, '')).filter((x) => /^_c4\/levels\//.test(x) && regOf(x));
+    if (!subs.length) continue;
+    const used = new Map(); // "file|instance" of blueprints named by Blueprint / Actor fields
+    const walk = (v, k) => { if (!v || typeof v !== 'object') return; if ((k === 'Blueprint' || k === 'Actor') && v.$import !== undefined) { const im = d.imports[v.$import]; used.set(im.file + '|' + im.instance, im); return; } for (const [kk, c] of Object.entries(v)) if (!kk.startsWith('@') && !kk.startsWith('%')) walk(c, kk); };
+    for (const x of d.instances) walk(x.value, '');
+    if (!used.size) continue;
+    learn(withLevel(bundles));
+    const need = []; // [name, list, "file|instance"]
+    for (const im of used.values()) {
+      let fn = byFile.get(im.file);
+      if (!fn) { learn(withLevel(new Set(index.filter((e) => e.kind === 'ebx' && docs.has(e.name)).map((e) => e.bundle.toLowerCase())))); fn = byFile.get(im.file); }
+      const t = fn && open(fn); if (!t) continue;
+      const x = t.instances.find((y) => y.guid === im.instance);
+      if (!x || !x.value || !/Blueprint$/.test(x.value.$type)) continue;
+      need.push([fn, 'BlueprintRegistry', im.file + '|' + im.instance]);
+      const o = x.value.Object; if (o && o.$instance !== undefined) need.push([fn, 'EntityRegistry', t.guid + '|' + t.instances[o.$instance].guid]);
+      for (const ti of t.imports || []) { // the effects it spawns (e.g. a kit's glass breaking)
+        let en = byFile.get(ti.file); if (!en) { const src = index.find((e) => e.kind === 'ebx' && e.name === fn); if (src) learn(withLevel([src.bundle.toLowerCase()])); en = byFile.get(ti.file); }
+        const te = en && open(en); const y = te && te.instances.find((z) => z.guid === ti.instance);
+        if (y && y.value && y.value.$type === 'EffectBlueprint') need.push([en, 'BlueprintRegistry', ti.file + '|' + ti.instance]);
+      }
+    }
+    for (const sub of subs) {
+      const reg = regOf(sub);
+      for (const [n, l, k] of need) {
+        if (reg[l].has(k)) continue;
+        const id = sub + '|' + l + '|' + k; if (seen.has(id)) continue; seen.add(id);
+        out.push(`${n} (used by ${name}) is not in the ${l} of ${sub}: append { "ref": "${n}", "object": "${k.split('|')[1]}" } to its RegistryContainer`);
+      }
+    }
+  }
+  for (const fd of fds.values()) fs.closeSync(fd);
+  return out;
+}
+
 function build(write) {
   loadGame();
   if (!fs.existsSync(L.INDEX_FILE)) { console.log('Building the asset index (first run only)...'); L.buildIndex(); }
@@ -220,8 +348,19 @@ function build(write) {
   };
   const writeOut = (rel, data) => { if (!write) return; const f = path.join(outDir, rel); fs.mkdirSync(path.dirname(f), { recursive: true }); fs.writeFileSync(f, data); };
   const refCache = new Map();
+  const copies = new Set();             // ebx made by "add" { "from", "as" } (new names, own GUIDs), in `ebx`
+  const addOps = [];                     // every "add", for the check of assets loaded by name
   const refTo = (name, object) => {
     const key = name.toLowerCase();
+    if (copies.has(key)) { // its objects may still change (duplicate): never cached
+      const d = ebx.get(key), inst = object ? String(object).toLowerCase() : d.primaryGuid;
+      if (!d.instances.some((x) => x.guid === inst)) throw new Error(`${name} has no object ${object}`);
+      return { file: d.guid, instance: inst };
+    }
+    if (ebx.has(key) && object) { // an asset an earlier change edits: its "duplicate" copies exist only there
+      const d = ebx.get(key), inst = String(object).toLowerCase();
+      if (d.instances.some((x) => x.guid === inst)) return { file: d.guid, instance: inst };
+    }
     if (!refCache.has(key)) {
       const p = F.parse(E.readAsGameSees(index, key).data); // throws "ebx not found" for unknown names
       refCache.set(key, { file: p.guid, primary: p.primaryGuid, objects: new Set(p.instances.map((x) => x.guid)) });
@@ -342,12 +481,43 @@ function build(write) {
       } else if (c.type === 'add') {
         // { "type": "add", "next": "<ebx name>", "add": ["<asset name>", ...] }: put those assets (with their picture
         // data) into every bundle that holds "next", e.g. a vinyl picture for a livery that had none
+        // An item is an ebx (with the res of the same name and its chunks) or a res that has no ebx of the same name
+        // (e.g. a car's physics, which its kit loads by name). { "from": "<ebx>", "as": "<new name>" } copies an ebx
+        // under a new name, with its own GUIDs: other changes can edit it ("asset": "<new name>") and refer to it.
         if (!c.next || !Array.isArray(c.add) || !c.add.length) throw new Error(`${id}: "add" needs "next" and a list "add"`);
-        const next = c.next.toLowerCase(), list = c.add.map((x) => x.toLowerCase());
+        const next = c.next.toLowerCase();
         if (!index.some((e) => e.kind === 'ebx' && e.name === next)) throw new Error(`${id}: ${c.next} not found in the game`);
-        for (const n of list) if (!index.some((e) => e.kind === 'ebx' && e.name === n)) throw new Error(`${id}: ${n} not found in the game`);
+        // "source": the bundle to copy from (e.g. a level that already uses the car), instead of the first one found
+        const source = c.source ? c.source.toLowerCase() : null;
+        if (source && !index.some((e) => e.bundle.toLowerCase() === source)) throw new Error(`${id}: bundle ${c.source} not found in the game`);
+        const inSource = (kinds, n) => !source || index.some((e) => kinds.includes(e.kind) && e.name === n && e.bundle.toLowerCase() === source);
+        const list = [], made = [];
+        for (const x of c.add) {
+          if (typeof x === 'string') {
+            const n = x.toLowerCase();
+            if (!index.some((e) => (e.kind === 'ebx' || e.kind === 'res') && e.name === n)) throw new Error(`${id}: ${n} not found in the game`);
+            if (!inSource(['ebx', 'res'], n)) throw new Error(`${id}: ${n} is not in bundle ${c.source}`);
+            list.push(n);
+            continue;
+          }
+          const from = x.from.toLowerCase(), as = x.as.toLowerCase();
+          if (!index.some((e) => e.kind === 'ebx' && e.name === from)) throw new Error(`${id}: ${x.from} not found in the game`);
+          if (!inSource(['ebx'], from)) throw new Error(`${id}: ${x.from} is not in bundle ${c.source}`);
+          if (index.some((e) => (e.kind === 'ebx' || e.kind === 'res') && e.name === as)) throw new Error(`${id}: ${x.as} already exists in the game; a copy needs a new name`);
+          if (index.some((e) => e.kind === 'res' && e.name === from)) throw new Error(`${id}: ${x.from} has a res of the same name; only an ebx without one can be copied under a new name`);
+          if (copies.has(as)) throw new Error(`${id}: ${x.as} is made twice`);
+          claim(`ebx|${as}|copy`, id, from, `new ${as}`);
+          ebx.set(as, copyEbx(W.decode(E.readAsGameSees(index, from).data), from, as, refTo));
+          copies.add(as);
+          made.push({ from, name: as });
+        }
         for (const n of list) claim(`add|${next}|${n}`, id, true, `${n} next to ${next}`);
-        writeOut(`adds/${sha1(next + '|' + list.join('|')).slice(0, 16)}.json`, Buffer.from(JSON.stringify({ next, add: list })));
+        for (const m of made) claim(`add|${next}|${m.name}`, id, true, `${m.name} next to ${next}`);
+        addOps.push({ id, next, list, made, source });
+        const json = { next, add: list };
+        if (made.length) json.copies = made;
+        if (source) json.source = source;
+        writeOut(`adds/${sha1(next + '|' + list.join('|') + made.map((m) => '|' + m.from + '>' + m.name).join('') + (source ? '|<' + source : '')).slice(0, 16)}.json`, Buffer.from(JSON.stringify(json)));
       } else if (c.type === 'text') {
         const installed = LOC.languages();
         const langs = c.lang ? [c.lang.toLowerCase()] : installed;
@@ -378,7 +548,8 @@ function build(write) {
     if (r.chars) writeOut(`chunk/${r.charsId}.chunk`, r.chars);
   }
   if (write) cachePrune();
-  return { enabled, count, conflicts, outDir, meshReports };
+  const warnings = [...missingByName(index, addOps, ebx), ...unregistered(index, ebx, addOps)];
+  return { enabled, count, conflicts, outDir, meshReports, warnings };
 }
 
 // ------------------------------------------------------------------ commands
@@ -403,6 +574,7 @@ function check() {
   console.log(`${r.enabled.length} enabled mod(s), ${r.count} change(s): all resolved against the game.`);
   if (r.meshReports.length) { console.log('Models:'); r.meshReports.forEach((x) => console.log('  ' + x)); }
   if (r.conflicts.length) { console.log('Conflicts:'); r.conflicts.forEach((c) => console.log('  - ' + c)); } else console.log('No conflicts.');
+  if (r.warnings.length) { console.log('Warnings:'); r.warnings.forEach((w) => console.log('  - ' + w)); }
   if (gamePatched()) console.log('(The game files are patched in place by an older version of this tool; values were read from the patched files.)');
 }
 // Older versions patched the game files in place; undo that first so the package is built from the original files.
@@ -416,6 +588,7 @@ function apply() {
   if (!DRY) undoInPlace();
   const r = build(true);
   r.conflicts.forEach((c) => console.log('  CONFLICT: ' + c));
+  r.warnings.forEach((w) => console.log('  WARNING: ' + w));
   if (!r.enabled.length) {
     if (!DRY && !runPatch('remove-package', '--package', PKG_DIR())) throw new Error('could not remove the mod package');
     console.log('No enabled mods: the game runs with its original files.');

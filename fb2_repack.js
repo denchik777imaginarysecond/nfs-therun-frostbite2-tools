@@ -309,10 +309,12 @@ function addToBundle(buf, adds) {
   for (const a of adds) {
     const k = a.kind + ':' + a.name.toLowerCase();
     if (has.has(k)) continue;
-    const e = a.from.entries.find((x) => x.kind + ':' + x.name.toLowerCase() === k);
-    if (!e) throw new Error(`${a.kind} ${a.name} is not in the bundle it should be copied from`);
-    if (e.kind === 'chunk' && e.chunk.readUInt32BE(16) !== 0) throw new Error(`chunk ${e.name}: only part of it is in its bundle; cannot be copied`);
-    b.entries.push(e); has.add(k); added++;
+    // a.source: copy the entry of that name under the new name a.name (its data is then replaced by the mod's)
+    const e = a.from.entries.find((x) => x.kind + ':' + x.name.toLowerCase() === a.kind + ':' + (a.source || a.name).toLowerCase());
+    if (!e) throw new Error(`${a.kind} ${a.source || a.name} is not in the bundle it should be copied from`);
+    // a chunk stored only from some offset on (a texture's small mip levels; the game streams the rest) is copied
+    // as it is, with its range: level bundles of the game hold such partial copies too (e.g. a car's diffuse texture)
+    b.entries.push(a.source ? { ...e, name: a.name } : e); has.add(k); added++;
   }
   return { buf: writeBundle(b), added };
 }
